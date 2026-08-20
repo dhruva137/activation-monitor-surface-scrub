@@ -1,0 +1,22 @@
+# Class A -- CPU only, used by src/ and experiments/*.py. Pinned to what
+# this repo was built and tested against.
+numpy==2.4.4
+pandas==2.2.3
+scikit-learn==1.6.1
+matplotlib==3.10.1
+scipy==1.15.2
+
+# Notebook construction (build_notebooks.py) and test runner.
+nbformat==5.10.4
+pytest==8.3.5
+
+# Class B -- Kaggle T4 notebook only (notebooks/surface_scrub_t4.ipynb).
+# Not required for anything in src/ or experiments/; imported lazily so
+# their absence never breaks the CPU path. Pins match the notebook's own
+# pinned-install cell; Kaggle's base image may already satisfy some of
+# these, in which case pip reinstalls the pinned version.
+torch==2.3.0
+transformers==4.41.2
+accelerate==0.30.1
+datasets==2.19.1
+bitsandbytes==0.43.1

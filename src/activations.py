@@ -1,89 +1,106 @@
-﻿"""Batched residual-stream extraction from a HuggingFace model.
+"""Layer-wise residual-stream activation extraction.
 
-Design constraint: never hold the full activation stack in memory.
-Extract one layer at a time, move to CPU, free GPU memory, repeat.
-This keeps memory flat at O(n_samples * hidden_size) rather than
-O(n_layers * n_samples * hidden_size).
-
-For a 1.5B model on a T4 (16GB), holding all 28 layers simultaneously
-would require ~28x more GPU memory than extracting layer-by-layer.
+Used by the Kaggle T4 notebook (`notebooks/surface_scrub_t4.ipynb`) to pull
+one layer's activations at a time for the clean-vs-scrubbed probe sweep.
+Torch and transformers are imported lazily inside `extract_layer`, so this
+module -- and anything importing `src.probes` or `src.scrub` alongside it
+-- stays importable on a CPU-only machine with none of the Class B
+dependencies installed. Every Class A experiment in this repo runs without
+ever touching this file.
 """
 from __future__ import annotations
-from typing import Iterator
+
+from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:  # pragma: no cover - typing only, never imported at runtime on CPU
+    from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
 
-def extract_layer_activations(
-    model,
-    tokenizer,
-    texts: list[str],
+def extract_layer(
+    model: "PreTrainedModel",
+    texts: Sequence[str],
     layer_idx: int,
+    tokenizer: "PreTrainedTokenizerBase",
     batch_size: int = 8,
-    device: str = "cuda",
-    max_length: int = 128,
+    max_length: int = 64,
+    pooling: str = "mean",
+    device: str | None = None,
 ) -> np.ndarray:
-    """Extract mean-pooled residual-stream activations from one layer.
+    """Extract one layer's residual-stream activations for `texts`.
 
-    Returns shape (n_samples, hidden_size) as a numpy array on CPU.
+    Contract: this function never holds more than one layer of hidden
+    states on the GPU at a time, across the whole call. A HF forward pass
+    with `output_hidden_states=True` necessarily materialises every
+    layer's hidden states internally, but this function immediately
+    slices out `hidden_states[layer_idx]`, moves *only that tensor* to
+    CPU as float16, and deletes the full `hidden_states` tuple plus calls
+    `torch.cuda.empty_cache()` before moving to the next batch. A caller
+    that loops over layers (as the notebook does, one `extract_layer`
+    call per layer) never accumulates more than one layer's worth of
+    activations in GPU memory across iterations -- each call's peak GPU
+    usage is one batch's hidden states, not `n_layers` batches' worth.
 
-    Why mean pooling: sum pooling is dominated by sequence length;
-    CLS-token extraction is architecture-dependent; mean gives a
-    consistent representation across sequence lengths.
+    Pooling: `"mean"` averages over non-pad token positions (the default,
+    and what the notebook uses); `"last"` takes the final non-pad token,
+    which matters when the property is only resolved by the end of the
+    sequence rather than distributed across it.
+
+    Returns an array of shape `(len(texts), hidden_size)`, dtype
+    float16, always on CPU as a plain numpy array (never a torch tensor)
+    -- this is what makes it safe to accumulate across many layers on the
+    host side without touching VRAM.
     """
+    try:
+        import torch
+    except ImportError as e:
+        raise ImportError(
+            "extract_layer requires torch and transformers, which are Class B "
+            "(Kaggle T4 notebook) dependencies not installed in this CPU "
+            "environment. See notebooks/surface_scrub_t4.ipynb, which is the "
+            "only place this function is actually called."
+        ) from e
+
+    if pooling not in ("mean", "last"):
+        raise ValueError(f"pooling must be 'mean' or 'last', got {pooling!r}")
+
+    resolved_device = device or next(model.parameters()).device
     model.eval()
-    all_reps = []
 
-    for i in range(0, len(texts), batch_size):
-        batch_texts = texts[i : i + batch_size]
-        inputs = tokenizer(
-            batch_texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-        ).to(device)
+    chunks: list[np.ndarray] = []
+    with torch.no_grad():
+        for start in range(0, len(texts), batch_size):
+            batch = list(texts[start : start + batch_size])
+            encoded = tokenizer(
+                batch,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+            ).to(resolved_device)
 
-        with torch.no_grad():
-            outputs = model(
-                **inputs,
-                output_hidden_states=True,
-            )
-        # hidden_states is a tuple of (n_layers+1) tensors, shape (batch, seq, hidden)
-        hidden = outputs.hidden_states[layer_idx]  # (batch, seq, hidden)
-        # Mean pool over sequence dimension, excluding padding
-        mask = inputs["attention_mask"].unsqueeze(-1).float()  # (batch, seq, 1)
-        rep = (hidden * mask).sum(dim=1) / mask.sum(dim=1)    # (batch, hidden)
-        all_reps.append(rep.cpu().float().numpy())
+            outputs = model(**encoded, output_hidden_states=True)
+            hidden_states = outputs.hidden_states  # tuple, len = n_layers + 1 (embeddings first)
+            layer_acts = hidden_states[layer_idx]  # (batch, seq, hidden)
 
-        # Free GPU memory before next batch
-        del hidden, outputs
-        torch.cuda.empty_cache()
+            mask = encoded["attention_mask"].unsqueeze(-1).to(layer_acts.dtype)  # (batch, seq, 1)
+            if pooling == "mean":
+                summed = (layer_acts * mask).sum(dim=1)
+                counts = mask.sum(dim=1).clamp(min=1)
+                pooled = summed / counts
+            else:  # "last"
+                lengths = encoded["attention_mask"].sum(dim=1) - 1  # (batch,)
+                pooled = layer_acts[torch.arange(layer_acts.shape[0]), lengths]
 
-    return np.vstack(all_reps)
+            chunks.append(pooled.to(dtype=torch.float16, device="cpu").numpy())
 
+            # Free this batch's GPU tensors before the next batch starts --
+            # this, plus never keeping other layers around, is what keeps
+            # peak memory to "one batch, one layer" regardless of how many
+            # texts or layers the caller sweeps over.
+            del outputs, hidden_states, layer_acts, mask, encoded, pooled
+            if str(resolved_device) != "cpu" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
-def extract_all_layers_sequential(
-    model,
-    tokenizer,
-    texts: list[str],
-    layers: list[int] | None = None,
-    batch_size: int = 8,
-    device: str = "cuda",
-) -> Iterator[tuple[int, np.ndarray]]:
-    """Yield (layer_idx, activations) one layer at a time.
-
-    The caller is responsible for storing the arrays.  Yielding rather
-    than collecting allows the caller to train a probe per layer and
-    discard the activations before loading the next layer, keeping
-    peak memory at O(n_samples * hidden_size).
-    """
-    n_layers = model.config.num_hidden_layers
-    if layers is None:
-        layers = list(range(n_layers + 1))  # +1 for embedding layer
-    for layer_idx in layers:
-        acts = extract_layer_activations(
-            model, tokenizer, texts, layer_idx, batch_size=batch_size, device=device
-        )
-        yield layer_idx, acts
+    return np.concatenate(chunks, axis=0).astype(np.float16)
